@@ -1,6 +1,6 @@
 # If Time Allowed
 
-Running list of "shipped the simple version now, here's the better version and why it was deferred." Each entry: what ships initially, what the limitation is, and what the improvement would be.
+Running list of "shipped the simple/fast version now, here's the better version and why it was deferred." Each entry: what ships initially, what the limitation is, and what the improvement would be.
 
 ## 1. Application-level heartbeat (ping/pong)
 
@@ -36,7 +36,7 @@ Running list of "shipped the simple version now, here's the better version and w
 
 ## 5. Pre-registration connection timeout
 
-**Initial:** no timeout — a connection that never sends `REGISTER` stays open indefinitely.
+**Initial:** no timeout — a connection that never sends `REGISTER` stays open indefinitely.  ideally we don't want a bunch of connections that never even registered as a client.
 
 **Limitation:** a client that connects and never registers occupies a slot against the bounded-connections cap indefinitely — not required by name, but loosely works against req #14 (one client's bad behavior shouldn't affect others) if the cap gets exhausted by zombie connections.
 
@@ -50,16 +50,10 @@ Running list of "shipped the simple version now, here's the better version and w
 
 **Improvement:** exponential (or capped) backoff between attempts, a max-attempts counter per entry, and a terminal/dead-letter state (plus an opcode to surface it) for a message that's exhausted its retries — mirrors SQS's `maxReceiveCount` + DLQ pattern.
 
-## 7. Shared test socket-plumbing helper
+## 7. Tests: Shared test socket-plumbing helper,  better organization of the integration tests in general, and tuned timeouts for CI to avoid flaky tests. 
 
-**Initial:** each Connection-level integration test class (`ConnectionTest`, `ConnectionDeliveryAckTest`, `ConnectionSendRejectionTest`) duplicates its own private `connectAndRegister`/`write`/`readLine`/`awaitTrue` helpers.
+**Initial:** each Connection-level integration test class (`ConnectionTest`, `ConnectionDeliveryAckTest`, `ConnectionSendRejectionTest`) duplicates its own private `connectAndRegister`/`write`/`readLine`/`awaitTrue` helpers. Also timeouts needed more time to be tuned for the CI environment, so each test class has its own `@BeforeAll` to set `RelayConfig.testTimeoutMillis` and `RelayConfig.deliveryAckTimeoutMillis` to values that work in CI. (currently seeing some intermittently failing tests due to race conditions)
 
-**Limitation:** same ~30 lines of socket boilerplate copy-pasted across test classes; a change to the handshake helper has to be made in every copy.
+**Limitation:** same ~30 lines of socket boilerplate copy-pasted across test classes; a change to the handshake helper has to be made in every copy. Tests are "try again" type of flaky. 
 
 **Improvement:** extract a shared test-support class once there are enough test classes repeating it to justify the indirection — deferred for now to keep each test class simple and self-contained to read on its own.
-
-## 8. Resend racing a concurrent ack of the original (considered, not a bug)
-
-**Race:** a resend's `trySend()` can see the original entry still present (not yet acked) and return `DUPLICATE` — creating no new entry, relying on the existing one to cover it. If that existing entry gets acked and removed a moment later (concurrent `DELIVER_ACK` on the recipient's connection, racing the resend on the sender's connection), nothing remains representing the resend.
-
-**Why this is accepted as correct, not fixed:** `messageId` is documented (protocol.md) as an idempotency key — a resend under the same ID is, by contract, a retry of identical content. In this race, that content was already delivered and acked exactly once, which fully satisfies at-least-once delivery for that `messageId`. "Fixing" this to always force a fresh delivery on a racing resend would reintroduce duplicate delivery of the same content to the recipient — worse than today's behavior, and contrary to what `DUPLICATE` exists to prevent. Deliberately left as-is.

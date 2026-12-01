@@ -1,7 +1,7 @@
 package com.msgrelay.protocol;
 
 /**
- * Pure line <-> Frame conversion, see protocol.md for details.
+ * Pure line <-> Frame conversion, see APPROACH.md protocol section for details.
  * Fields are split by whitespace character.
  */
 public final class FrameCodec {
