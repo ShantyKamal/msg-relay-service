@@ -39,28 +39,28 @@
                └─────────┬─────────┘     per accepted socket and goes straight back to listening
                          │ spawns, per accepted socket
                          ▼
-       ┌─────────────────────────────────────────────────┐
+       ┌───────────────────────────────────────────────────┐
        │                    Connection                     │  × N, one per live socket
-       │     (no clientId until REGISTER attaches one)      │
-       │                                                     │
-       │   ┌────────────┐        ┌───────────────────┐      │
-       │   │   Reader   │───────▶│  outbound queue    │      │
-       │   │  Thread    │ reply  │  (LinkedBlockingQ,  │      │
-       │   │ (blocking  │ to own │  bounded, belongs   │      │
-       │   │  reads,    │ client │  to THIS connection │      │
-       │   │  sequential│        │  only)              │      │
-       │   │  parse +   │        └──────────┬──────────┘      │
-       │   │  dispatch) │                   │ blocking take() │
-       │   └─────┬──────┘                   ▼                │
-       │         │                 ┌───────────────────┐      │
-       │         │                 │   Writer Thread    │      │
-       │         │                 │  (sole writer to   │      │
-       │         │                 │  this socket — no  │      │
-       │         │                 │  "doorbell"; the   │      │
-       │         │                 │  queue's own take() │      │
-       │         │                 │  is the wakeup)     │      │
-       │         │                 └───────────────────┘      │
-       └─────────┼───────────────────────────────────────────┘
+       │     (no clientId until REGISTER attaches one)     │
+       │                                                   │
+       │   ┌────────────┐        ┌────────────────────┐    │
+       │   │   Reader   │───────▶│  outbound queue    │    │
+       │   │  Thread    │ reply  │  (LinkedBlockingQ,  │   │
+       │   │ (blocking  │ to own │  bounded, belongs   │   │
+       │   │  reads,    │ client │  to THIS connection │   │
+       │   │  sequential│        │  only)              │   │
+       │   │  parse +   │        └──────────┬──────────┘   │
+       │   │  dispatch) │                   │ blocking take() 
+       │   └─────┬──────┘                   ▼              │
+       │         │                 ┌────────────────────┐  │
+       │         │                 │   Writer Thread    │  │
+       │         │                 │  (sole writer to   │  │
+       │         │                 │  this socket — no  │  │
+       │         │                 │  "doorbell"; the   │  │
+       │         │                 │  queue's own take()│  │
+       │         │                 │  is the wakeup)    │  │
+       │         │                 └────────────────────┘  │
+       └─────────┼─────────────────────────────────────────┘
                  │ REGISTER / SEND / DELIVER_ACK dispatch
                  │ (app-state lookups + mutations only —
                  │  the Writer above never touches these)
@@ -69,29 +69,15 @@
        │              REGISTRY                 │   clientId -> LogicalClient
        └──────────────────┬────────────────────┘
                           ▼
-       ┌────────────────────────────────────────────────┐
+       ┌──────────────────────────────────────────────────┐
        │                 LogicalClient                    │  one per clientId, outlives
        │   current Connection ref (or none, if offline)   │  any single TCP connection
        │   + its own Mailbox:                             │
        │     LinkedHashMap<msgId, MailboxEntry>           │
        │     (own synchronized lock — one per recipient,  │
        │      so different recipients never contend)      │
-       └────────────────────────────────────────────────┘
+       └──────────────────────────────────────────────────┘
 
-The relay step itself crosses connections — that's the one thing a
-single generic "Connection" box above can't show: a `SEND` handled on
-Connection A's Reader thread looks up the *recipient's* LogicalClient
-in the Registry, claims the Mailbox entry, and enqueues the `DELIVER`
-directly onto **Connection B's** outbound queue — a different
-Connection's queue than the one A's Reader is running on. B's own
-Writer thread (already blocked on its own queue's `take()`) is what
-actually sends it to Client B. Nothing in this path blocks on anything
-belonging to Connection A once that enqueue succeeds.
-
-
-## Protocol
-
-All frames are newline-terminated text. The first token is the operation name; field boundaries are whitespace, while the final payload field is greedy.
 
 ### Some Interaction Sequence Examples
 
@@ -135,7 +121,9 @@ All frames are newline-terminated text. The first token is the operation name; f
    `Server -> Client A:   ERROR SERVER_SHUTDOWN Server is shutting down`  
    *(connection closed)*
 
+## Protocol
 
+All frames are newline-terminated text. The first token is the operation name; field boundaries are whitespace, while the final payload field is greedy. See below for available operations and examples. 
    
 ## Line grammar
 
@@ -245,7 +233,7 @@ All frames are newline-terminated text. The first token is the operation name; f
 
 ## State Model
 
-Resolved: documenting both — actually-persisted states and useful-but-not-persisted concepts — but marked explicitly, so the distinction isn't lost. Only `MessageState.ACCEPTED` and `MessageState.DELIVERY_ATTEMPTED` are real enum values a `MailboxEntry` can hold. (The rest are conceptual waypoints to help with understanding the state of a message or client at any point in time within the system)
+Documenting actually-persisted states and useful-but-not-persisted concepts — but marked explicitly, so the distinction isn't lost. Only `MessageState.ACCEPTED` and `MessageState.DELIVERY_ATTEMPTED` are real enum values a `MailboxEntry` can hold. (The rest are conceptual waypoints to help with understanding the state of a message or client at any point in time within the system)
 
 ### Message States
 | State | Persisted? | Meaning |
@@ -310,7 +298,8 @@ Also shared, but server bookkeeping rather than relay state (not in the original
 - Stale/dead connections are detected via TCP-level failure only: an outright read/write I/O error, or — since `socket.setKeepAlive(true)` is enabled — the OS's own (slow-by-default) TCP keepalive eventually erroring the socket. No application-level heartbeat exists, so a connected-but-hung client process (not a dead transport) isn't detected at all by this mechanism.
 - The `DELIVER_ACK` timeout retry is unbounded: no backoff, no max-attempts, no dead-letter terminal state — a persistently non-acking (but connected) client gets retried at the same fixed interval forever (`if-time-allowed.md` #6).
 - A resend racing a concurrent ack of the same messageId can be silently absorbed with no new entry created — analyzed and deliberately left as-is, since the content was already delivered-and-acked once, satisfying the idempotency-key contract this protocol documents (`if-time-allowed.md` #8).
-- Two requirements have no automated test, by explicit scope decision rather than oversight: slow-client isolation and concurrent-multi-sender correctness under contention (both were planned, neither was simple enough to justify finishing against the clock — see the test-boundary discussion this was cut from).
+- No automated test for req 14's slow-client isolation (a non-reading client shouldn't block others) or req 15's concurrent-multi-sender correctness (N threads sending to one recipient, no lost/duplicate/corrupted entries) — both planned, cut as not simple enough to finish safely in time. (a slow-client test would need deliberately engineering a deterministic saturation scenario (filling a queue or buffer without relying on flaky timing), and acconcurrent-multi-sender test needs real thread orchestration (synchronized start, then draining N deliveries while respecting head-of-line blocking)  Rather than fake
+  coverage or rush something fragile, I explicitly scoped them out)
 
 ## Next Steps
 
