@@ -65,4 +65,28 @@ final class Mailbox {
         }
     }
 
+    /**
+     * Reverts one entry back to ACCEPTED, but only if it's still exactly the entry a
+     * caller previously claimed (by identity, not just by messageId) and it's still
+     * DELIVERY_ATTEMPTED. Used by the DELIVER_ACK timeout.
+     *
+     * @return true if this call actually reverted the entry (caller should retry
+     *         delivery); false if there was nothing to do.
+     */
+    synchronized boolean revertIfStillAttempted(String messageId, MailboxEntry expectedEntry) {
+        MailboxEntry current = entries.get(messageId);
+        if (current == expectedEntry && current.state() == MessageState.DELIVERY_ATTEMPTED) {
+            current.revertToAccepted();
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Test only
+     */
+    synchronized boolean contains(String messageId) {
+        return entries.containsKey(messageId);
+    }
+
 }

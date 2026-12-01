@@ -97,5 +97,5 @@
 ## If time allowed
 
 - Pre-registration connection timeout duration: ideally we don't want a bunch of connections that never even registered as a client. 
-- Retry policy, mailbox/registration retention — parked per if-time-allowed.md / assumptions.md
+- Retry policy: implemented for the connected-but-non-acking case (`DELIVER_ACK` timeout, fixed interval, unbounded retries, no dead-letter yet — see if-time-allowed.md #6). Mailbox/registration retention still parked per if-time-allowed.md #4.
 

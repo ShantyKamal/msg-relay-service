@@ -11,7 +11,8 @@ public record RelayConfig(
         int outboundQueueCapacity,
         int maxFrameLineChars,
         int maxPayloadChars,
-        long shutdownGracePeriodMillis) {
+        long shutdownGracePeriodMillis,
+        long deliveryAckTimeoutMillis) {
 
     private static final int DEFAULT_PORT = 8000;
     private static final int DEFAULT_MAILBOX_CAPACITY = 100;
@@ -22,19 +23,21 @@ public record RelayConfig(
     private static final int DEFAULT_MAX_FRAME_LINE_CHARS = 4096;
     private static final int DEFAULT_MAX_PAYLOAD_CHARS = 300;
     private static final long DEFAULT_SHUTDOWN_GRACE_PERIOD_MILLIS = 2000; // keep well under orchestrator SIGKILL deadlines (e.g. k8s terminationGracePeriodSeconds)
+    private static final long DEFAULT_DELIVERY_ACK_TIMEOUT_MILLIS = 5000; // visibility-timeout-style redelivery for a connected-but-non-acking recipient
 
     /** Default configuration for the relay. */
     public RelayConfig() {
         this(DEFAULT_PORT, DEFAULT_MAILBOX_CAPACITY, DEFAULT_CONNECTION_MEMORY_BUDGET_BYTES,
                 DEFAULT_THREAD_STACK_BYTES, DEFAULT_OUTBOUND_QUEUE_CAPACITY,
-                DEFAULT_MAX_FRAME_LINE_CHARS, DEFAULT_MAX_PAYLOAD_CHARS, DEFAULT_SHUTDOWN_GRACE_PERIOD_MILLIS);
+                DEFAULT_MAX_FRAME_LINE_CHARS, DEFAULT_MAX_PAYLOAD_CHARS, DEFAULT_SHUTDOWN_GRACE_PERIOD_MILLIS,
+                DEFAULT_DELIVERY_ACK_TIMEOUT_MILLIS);
     }
 
     /** Convenience for call sites that customize only mailbox capacity. */
     public RelayConfig(int mailboxCapacity) {
         this(DEFAULT_PORT, mailboxCapacity, DEFAULT_CONNECTION_MEMORY_BUDGET_BYTES, DEFAULT_THREAD_STACK_BYTES,
                 DEFAULT_OUTBOUND_QUEUE_CAPACITY, DEFAULT_MAX_FRAME_LINE_CHARS, DEFAULT_MAX_PAYLOAD_CHARS,
-                DEFAULT_SHUTDOWN_GRACE_PERIOD_MILLIS);
+                DEFAULT_SHUTDOWN_GRACE_PERIOD_MILLIS, DEFAULT_DELIVERY_ACK_TIMEOUT_MILLIS);
     }
 
     /**

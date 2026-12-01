@@ -27,7 +27,6 @@
 16. The server shuts down predictably.
 
 ## Architecture
-TODO: redo this. 
 
      Client A        Client B        ...Client X
         │               │               │
@@ -54,7 +53,7 @@ TODO: redo this.
        │   └─────┬──────┘      └─────▲──────┘      │
        └─────────┼───────────────────┼─────────────┘
                  │                   │
-                 ▼                   │ doorbell signal
+                 ▼                   │ 
        ┌───────────────────────────────────────┐
        │              REGISTRY                 │   clientId -> (Connection, Mailbox)
        └──────────────────┬────────────────────┘
@@ -105,10 +104,11 @@ All frames are newline-terminated text. The first token is the operation name; f
    **Sequence (`RelayServer.shutdown()`), same steps/order every time — req #16:**
    1. Close the server socket — stops accepting new connections; the accept loop's blocking `accept()` throws and exits.
    2. For every currently-live connection: send `ERROR SERVER_SHUTDOWN`, then close it. Reuses the same race-free "enqueue reply + `ClosePill`, let the writer thread flush-then-close" mechanism as `PROTOCOL_VIOLATION`/`FRAME_TOO_LARGE` — the shutdown caller never closes a socket directly itself.
+   3. Bounded wait (`RelayConfig.shutdownGracePeriodMillis`, default 2000ms): poll until `liveConnections` is empty (each `Connection` removes itself via its `onClose` callback once its writer thread actually flushes the notice and closes) or the grace period elapses, whichever comes first. Bounded, not indefinite — a slow or stuck client's TCP receive window must never hang process exit; anything still open past the deadline is abandoned to the subsequent process exit/OS teardown.
 
-   **Two triggers, same method:** a JVM shutdown hook (`Runtime.getRuntime().addShutdownHook(...)`, registered in `Main`) for a real `SIGTERM`, or a direct in-process call (what tests use).
+   **Two triggers, same method:** a JVM shutdown hook (`Runtime.getRuntime().addShutdownHook(...)`, registered in `Main`) for a real `SIGTERM` or `SIGINT`/Ctrl+C, or a direct in-process call (what tests use). `SIGKILL` bypasses shutdown hooks entirely — no process can catch it — so the grace period must stay comfortably under any orchestrator's kill deadline (e.g. Kubernetes `terminationGracePeriodSeconds`), or `SIGKILL` lands before the drain finishes. Verified live: `SIGTERM` → client receives `ERROR SERVER_SHUTDOWN` → clean EOF → process exit, in ~50ms against the default 2000ms budget.
 
-   **Known tradeoff, accepted as-is:** notices are fire-and-forget — enqueued and left for each connection's writer thread to flush asynchronously, not waited on. For a direct in-process call (tests), this is fine: the JVM keeps running, so the writer thread gets to flush on its own time. For a *real* `SIGTERM`-triggered shutdown, there's a narrow window where the JVM could finish tearing down daemon threads before a given write lands, so a client could see the connection drop without ever receiving the courtesy `ERROR SERVER_SHUTDOWN`. The alternative — join each writer thread with a bounded timeout before returning from `shutdown()` — would close that gap but adds real complexity (per-connection completion tracking) for a guarantee this exercise doesn't require; not built.
+   **Resolved tradeoff (previously accepted as fire-and-forget, now closed):** notices used to be enqueued and left for each connection's writer thread to flush asynchronously, with `shutdown()` returning immediately — for a real `SIGTERM`, there was a narrow window where the JVM could finish tearing down daemon threads before a given write landed, so a client could see the connection drop without ever receiving the courtesy `ERROR SERVER_SHUTDOWN`. Step 3 above closes that gap with a bounded poll-wait rather than an unbounded one, so a stuck client can't hang shutdown indefinitely.
 
 
 ### Frame summary
@@ -154,22 +154,26 @@ Framing and malformed-input behavior:
 | `DEAD` | No application heartbeat/ping-pong is implemented, so stale peers may remain undetected until an attempted read or write fails. |
 
 ## Shared States
-* Client Registry 
-  * Writes by ...  
-  * Reads by: all client readers and .... 
-  * Lifetime: 
-* Per Client Mailbox 
-   * Holds: The actual message backlog + state (ACCEPTED/DELIVERY_ATTEMPTED/...)
-    * Writes by .... 
-    * Reads by...
-    * Lifetime: 
-    * Guarded by: Its own intrinsic lock (synchronized methods)
-* Writer outbound queue: 
-    * Holds: Already-encoded lines about to be written to this wire.
-    * Writes by:
-    * Reads by: 
-    * Lifetime: Dies with the connection; a new connection gets a new queue.
-    * Guarded by: LinkedBlockingQueue's internal locks
+* Client Registry (`Registration.clients`: `clientId -> LogicalClient`; each `LogicalClient` in turn holds its current `Connection` reference and its `Mailbox`)
+  * Holds: every `clientId` ever seen, and which live `Connection` (if any) is currently attached to it.
+  * Writes by: any reader thread handling `REGISTER` — `Registration.getOrCreate()` creates the entry on first registration; `LogicalClient.attach()`/`detach()` update which `Connection` is currently bound, called from whichever reader thread is handling that `REGISTER` (attach) or from whichever thread (reader or writer — whichever gets there first) runs that connection's `close()` (detach).
+  * Reads by: any reader thread handling `SEND` (`Registration.get(recipientId)` to find the recipient's `LogicalClient`), and anywhere a connection needs to check `recipient.connection()` to decide whether to push a `DELIVER` now.
+  * Lifetime: for the life of the process — entries are never evicted once created, even after a client disconnects for good (see if-time-allowed.md #4).
+  * Guarded by: `ConcurrentHashMap` for the `clientId -> LogicalClient` map itself (atomic `computeIfAbsent`); the per-`LogicalClient` `connection` field is guarded separately, by `synchronized` methods on that one `LogicalClient` instance (`attach`/`detach`/`connection()`) — not by the map.
+* Per Client Mailbox
+    * Holds: the message backlog (`LinkedHashMap<messageId, MailboxEntry>`), each entry carrying its own state (`ACCEPTED`/`DELIVERY_ATTEMPTED`).
+    * Writes by: the sender's reader thread (`trySend()` on `SEND`); the recipient's reader thread (`tryClaimNextForDelivery()` marking an entry attempted, on `REGISTER`/`SEND`/`DELIVER_ACK`; `acknowledge()` on `DELIVER_ACK`); whichever thread runs that connection's `close()` (`revertInFlightToPending()` on disconnect); the *new* connection's reader thread on a re-registration that evicts an older one (`revertInFlightToPending()` inside `attach()`, for the race where the old connection's own `close()` can't safely do it); and the shared ack-timeout scheduler thread (`revertIfStillAttempted()`, firing `deliveryAckTimeoutMillis` after an unacked `DELIVER`).
+    * Reads by: the same set of callers above — every mailbox operation reads and writes inside one `synchronized` method, there's no separate read-only caller in production code (a `contains()` accessor exists but is test-only, for polling in tests).
+    * Lifetime: created on a `clientId`'s first registration (`Registration.getOrCreate`), lives for the process lifetime tied to its `LogicalClient` — never evicted, independent of whether a connection is currently attached.
+    * Guarded by: its own intrinsic lock (`synchronized` instance methods) — one lock per mailbox, so different recipients' mailboxes never contend with each other.
+* Writer outbound queue (`Connection.outbound`: `LinkedBlockingQueue<OutboundItem>`, one per live `Connection`)
+    * Holds: already-encoded lines (`Line`) queued to go out on this one socket, or a `ClosePill` sentinel meaning "close after flushing everything queued ahead of this."
+    * Writes by: this connection's own reader thread (replying to its own client's commands); for a recipient's queue specifically — any *other* connection's reader thread pushing a `DELIVER` (cross-connection, the actual relay step), this connection's own reader thread pushing the next queued entry after its own `DELIVER_ACK`, the shared ack-timeout scheduler thread retrying a push after a timeout, and `RelayServer.shutdown()` enqueuing `ERROR SERVER_SHUTDOWN` + `ClosePill` on every live connection.
+    * Reads by: this connection's own writer thread only — sole consumer, via blocking `take()`.
+    * Lifetime: dies with the connection; a new connection gets a new queue.
+    * Guarded by: `LinkedBlockingQueue`'s own internal locks; bounded (`outboundQueueCapacity`), and every enqueue site uses non-blocking `offer()` — a full queue silently drops the item rather than blocking the enqueuing thread (see `Mailbox.tryClaimNextForDelivery()`'s own documented caveat: the entry can be marked `DELIVERY_ATTEMPTED` before this `offer()` is known to have actually succeeded).
+
+Also shared, but server bookkeeping rather than relay state (not in the original three above, included for completeness): `RelayServer.liveConnections` (`ConcurrentHashMap<Integer, Connection>`) and `activeConnections` (`AtomicInteger`) — written by the acceptor thread on accept and by each connection's `onClose` callback on close, read by `shutdown()`/`awaitDrain()` and the accept loop's capacity check; both guarded by their own concurrent-collection/atomic semantics, no external lock needed.
 
 ## Concurrency Model
 

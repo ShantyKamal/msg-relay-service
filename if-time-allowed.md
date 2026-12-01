@@ -44,11 +44,11 @@ Running list of "shipped the simple version now, here's the better version and w
 
 ## 6. Retry interval / backoff / max attempts for in-connection delivery
 
-**Initial:** no timer-based retry while a connection stays open — redelivery only happens on reconnect, which already satisfies req #8/#10's at-least-once requirement as written.
+**Implemented:** a fixed `DELIVER_ACK` timeout (`RelayConfig.deliveryAckTimeoutMillis`, default 5000ms, via a shared daemon `ScheduledExecutorService` in `RelayServer`). If a connected recipient hasn't acked within that window, `Mailbox.revertIfStillAttempted()` reverts the entry from `DELIVERY_ATTEMPTED` back to `ACCEPTED` (identity-checked against the exact entry the timeout was armed for, so an on-time ack, a disconnect, or a resend-after-ack under the same `messageId` are all safe no-ops) and `Connection` immediately retries delivery on that same still-live connection. An offline recipient's in-flight entry now reverts to `ACCEPTED` immediately on disconnect (`LogicalClient.detach()`, not lazily deferred to the next reconnect) and is *not* retried while offline — it only gets re-pushed once a connection reattaches for that `clientId`.
 
-**Limitation:** if a client stays connected but never sends `DELIVER_ACK` (e.g. a client-side bug, not a disconnect), the message sits `DELIVERY_ATTEMPTED` forever with no forced re-push or escalation.
+**Limitation:** no backoff — same fixed interval every retry, so a persistently stuck (connected, non-acking) client gets re-pushed at a constant rate forever — and no max-attempts/dead-letter terminal state, so a message can be retried indefinitely with no way to give up on it.
 
-**Improvement:** a configurable retry interval + max attempts + terminal/dead-letter behavior for messages stuck `DELIVERY_ATTEMPTED` past a timeout while still connected.
+**Improvement:** exponential (or capped) backoff between attempts, a max-attempts counter per entry, and a terminal/dead-letter state (plus an opcode to surface it) for a message that's exhausted its retries — mirrors SQS's `maxReceiveCount` + DLQ pattern.
 
 ## 7. Shared test socket-plumbing helper
 
@@ -57,3 +57,9 @@ Running list of "shipped the simple version now, here's the better version and w
 **Limitation:** same ~30 lines of socket boilerplate copy-pasted across test classes; a change to the handshake helper has to be made in every copy.
 
 **Improvement:** extract a shared test-support class once there are enough test classes repeating it to justify the indirection — deferred for now to keep each test class simple and self-contained to read on its own.
+
+## 8. Resend racing a concurrent ack of the original (considered, not a bug)
+
+**Race:** a resend's `trySend()` can see the original entry still present (not yet acked) and return `DUPLICATE` — creating no new entry, relying on the existing one to cover it. If that existing entry gets acked and removed a moment later (concurrent `DELIVER_ACK` on the recipient's connection, racing the resend on the sender's connection), nothing remains representing the resend.
+
+**Why this is accepted as correct, not fixed:** `messageId` is documented (protocol.md) as an idempotency key — a resend under the same ID is, by contract, a retry of identical content. In this race, that content was already delivered and acked exactly once, which fully satisfies at-least-once delivery for that `messageId`. "Fixing" this to always force a fresh delivery on a racing resend would reintroduce duplicate delivery of the same content to the recipient — worse than today's behavior, and contrary to what `DUPLICATE` exists to prevent. Deliberately left as-is.

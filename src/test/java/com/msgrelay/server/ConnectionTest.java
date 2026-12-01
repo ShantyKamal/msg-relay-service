@@ -98,7 +98,8 @@ class ConnectionTest {
 
     @Test
     @Timeout(5)
-    void send_duplicateMessageId_isReacceptedWithoutRedeliveryButResendAfterAckIsTreatedAsNew() throws IOException {
+    void send_duplicateMessageId_isReacceptedWithoutRedeliveryButResendAfterAckIsTreatedAsNew()
+            throws IOException, InterruptedException {
         try (ServerSocket serverSocket = new ServerSocket(0)) {
             Registration registration = new Registration(new RelayConfig(10));
 
@@ -116,8 +117,16 @@ class ConnectionTest {
                 write(clientA, "SEND msg1 clientB hello\n");
                 assertEquals("SEND_ACCEPTED msg1", readLine(clientA));
 
-                // ack the original — the entry is now fully removed from the mailbox
+                // ack the original — the entry is now fully removed from the mailbox.
+                // DELIVER_ACK has no reply frame, and this ack and the next SEND travel
+                // on two different connections handled by two independent reader
+                // threads — nothing orders "ack processed" before "next SEND processed"
+                // just because the test wrote them in this order. Poll the mailbox
+                // directly (package-visible, same pattern as the connection.isEmpty()
+                // polls above) instead of assuming it.
+                LogicalClient recipientB = registration.get("clientB");
                 write(clientB, "DELIVER_ACK msg1\n");
+                awaitTrue(() -> !recipientB.mailbox().contains("msg1"));
 
                 // same messageId sent again, now that the original was acked and removed — the
                 // server has no memory of a removed message, so this is treated as brand-new
@@ -141,6 +150,51 @@ class ConnectionTest {
 
                 assertEquals("SEND_ACCEPTED msg1", readLine(clientA));
                 assertEquals("DELIVER msg1 clientA hello", readLine(clientB));
+            }
+        }
+    }
+
+    @Test
+    @Timeout(5)
+    void send_malformedFrame_getsErrorButStaysOpenAndUsable() throws IOException {
+        try (ServerSocket serverSocket = new ServerSocket(0)) {
+            Registration registration = new Registration(new RelayConfig(10));
+
+            try (Socket clientA = connectAndRegister(serverSocket, registration, 1, "clientA");
+                 Socket clientB = connectAndRegister(serverSocket, registration, 2, "clientB")) {
+
+                // missing messageId (3 tokens where SEND expects 4) — malformed content on
+                // an already-attached connection, not an ordering violation, so the
+                // connection must stay open per req 14 ("malformed client does not block
+                // unrelated clients")
+                write(clientA, "SEND clientB hello\n");
+                assertEquals("ERROR MALFORMED_FRAME Expected 4 fields for SEND, got 3", readLine(clientA));
+
+                // clientA's own connection still works afterwards...
+                write(clientA, "SEND msg1 clientB hello\n");
+                assertEquals("SEND_ACCEPTED msg1", readLine(clientA));
+                // ...and clientB, an unrelated connection, was never affected either
+                assertEquals("DELIVER msg1 clientA hello", readLine(clientB));
+            }
+        }
+    }
+
+    @Test
+    @Timeout(5)
+    void send_lineExceedsMaxFrameLength_rejectsWithFrameTooLargeAndCloses() throws IOException {
+        try (ServerSocket serverSocket = new ServerSocket(0)) {
+            Registration registration = new Registration(new RelayConfig(10));
+
+            try (Socket clientSocket = connectAndRegister(serverSocket, registration, 1, "clientA")) {
+                // no-config Connection constructor defaults maxFrameLineChars to 4096;
+                // one character past that with no terminator must never be accepted as a line
+                write(clientSocket, "x".repeat(4097));
+
+                assertEquals(
+                        "ERROR FRAME_TOO_LARGE line exceeded 4096 characters without a terminator",
+                        readLine(clientSocket));
+                assertEquals(-1, clientSocket.getInputStream().read(),
+                        "connection should be closed after FRAME_TOO_LARGE");
             }
         }
     }

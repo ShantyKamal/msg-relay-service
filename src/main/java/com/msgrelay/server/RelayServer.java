@@ -11,10 +11,13 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Represents the entrance door to the Relay Server. It listens for new client connections and spawns a new Connection object and completely hands off handling of the accepted client's traffic, and goes straight back to listening.
+ * Represents the entrance door to the Relay Server. It listens for new client connections and spawns a new Connection
+ * object and completely hands off handling of the accepted client's traffic, and goes straight back to listening.
  */
 public final class RelayServer {
 
@@ -24,6 +27,11 @@ public final class RelayServer {
     private final AtomicInteger connectionIdCounter = new AtomicInteger();
     private final AtomicInteger activeConnections = new AtomicInteger();
     private final Map<Integer, Connection> liveConnections = new ConcurrentHashMap<>();
+    private final ScheduledExecutorService ackTimeoutSchedulerForAllConnections = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "ack-timeout-scheduler");
+        t.setDaemon(true);
+        return t;
+    });
     private volatile ServerSocket serverSocket;
 
     public RelayServer(RelayConfig config) {
@@ -42,6 +50,17 @@ public final class RelayServer {
         acceptLoop();
     }
 
+    /**
+     * Test-only: the actual bound port once start() has set up the listening socket on
+     * another thread (start() blocks in the accept loop), 0 before that. Lets a test
+     * start the server with port 0 (OS-assigned, avoids port collisions) and still
+     * learn which port to connect to.
+     */
+    int boundPort() {
+        ServerSocket socket = serverSocket;
+        return socket == null ? 0 : socket.getLocalPort();
+    }
+
     public void shutdown() {
         if (serverSocket != null) {
             try {
@@ -54,6 +73,7 @@ public final class RelayServer {
             connection.shutdownWithNotice();
         }
         awaitDrain(config.shutdownGracePeriodMillis());
+        ackTimeoutSchedulerForAllConnections.shutdownNow();
     }
 
     /**
@@ -84,9 +104,13 @@ public final class RelayServer {
                     rejectServerFull(socket);
                     continue;
                 }
+                // Relies on the OS's own TCP keepalive probing (not an app-level heartbeat)
+                // to eventually notice a peer that vanished without a clean FIN (slow but better than nothing, didn't want to implement heartbeats)
+                socket.setKeepAlive(true);
                 int id = connectionIdCounter.incrementAndGet();
                 Connection connection = new Connection(id, socket, registration, config.outboundQueueCapacity(),
-                        config.maxFrameLineChars(), config.maxPayloadChars(), () -> {
+                        config.maxFrameLineChars(), config.maxPayloadChars(), ackTimeoutSchedulerForAllConnections,
+                        config.deliveryAckTimeoutMillis(), () -> {
                             activeConnections.decrementAndGet();
                             liveConnections.remove(id);
                         });

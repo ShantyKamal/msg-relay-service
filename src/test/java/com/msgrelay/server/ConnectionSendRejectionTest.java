@@ -60,6 +60,28 @@ class ConnectionSendRejectionTest {
         }
     }
 
+    @Test
+    @Timeout(5)
+    void send_payloadOverMaxLength_rejectsWithPayloadTooLarge() throws IOException {
+        try (ServerSocket serverSocket = new ServerSocket(0)) {
+            Registration registration = new Registration(new RelayConfig(10));
+
+            try (Socket clientA = connectAndRegister(serverSocket, registration, 1, "clientA");
+                 Socket clientB = connectAndRegister(serverSocket, registration, 2, "clientB")) {
+
+                // Connection's no-config constructor defaults maxPayloadChars to 300
+                String oversizedPayload = "x".repeat(301);
+                write(clientA, "SEND msg1 clientB " + oversizedPayload + "\n");
+                assertEquals("SEND_REJECTED msg1 PAYLOAD_TOO_LARGE", readLine(clientA));
+
+                // rejected before a mailbox entry is ever created — nothing to deliver
+                write(clientA, "SEND msg2 clientB hello\n");
+                assertEquals("SEND_ACCEPTED msg2", readLine(clientA));
+                assertEquals("DELIVER msg2 clientA hello", readLine(clientB));
+            }
+        }
+    }
+
     private static Socket connectAndRegister(
             ServerSocket serverSocket, Registration registration, int connectionId, String clientId)
             throws IOException {

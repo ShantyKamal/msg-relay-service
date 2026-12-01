@@ -21,6 +21,8 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * One live TCP connection: a reader thread that blocks on readLine() and a writer
@@ -40,6 +42,8 @@ final class Connection {
     private final int maxFrameLineChars;
     private final int maxPayloadChars;
     private final BlockingQueue<OutboundItem> outbound;
+    private final ScheduledExecutorService ackTimeoutScheduler;
+    private final long ackTimeoutMillis;
 
     private Thread readerThread;
     private Thread writerThread;
@@ -48,18 +52,24 @@ final class Connection {
 
     Connection(int id, Socket socket, Registration registration) {
         this(id, socket, registration, DEFAULT_OUTBOUND_QUEUE_CAPACITY, DEFAULT_MAX_FRAME_LINE_CHARS,
-                DEFAULT_MAX_PAYLOAD_CHARS, () -> { });
+                DEFAULT_MAX_PAYLOAD_CHARS, null, 0, () -> { });
     }
 
-    /** onClose: invoked exactly once, when this connection actually closes (e.g. to decrement an active-connections counter). */
+    /**
+     * onClose: invoked exactly once, when this connection actually closes (e.g. to
+     * decrement an active-connections counter).
+     */
     Connection(int id, Socket socket, Registration registration, int outboundQueueCapacity, int maxFrameLineChars,
-            int maxPayloadChars, Runnable onClose) {
+            int maxPayloadChars, ScheduledExecutorService ackTimeoutScheduler, long ackTimeoutMillis,
+            Runnable onClose) {
         this.id = id;
         this.socket = socket;
         this.registration = registration;
         this.maxFrameLineChars = maxFrameLineChars;
         this.maxPayloadChars = maxPayloadChars;
         this.outbound = new LinkedBlockingQueue<>(outboundQueueCapacity);
+        this.ackTimeoutScheduler = ackTimeoutScheduler;
+        this.ackTimeoutMillis = ackTimeoutMillis;
         this.onClose = onClose;
     }
 
@@ -88,14 +98,7 @@ final class Connection {
         }
     }
 
-    /**
-     * Like BufferedReader.readLine(), but bounded: a line exceeding maxFrameLineChars
-     * without a '\n' terminator triggers ERROR FRAME_TOO_LARGE and closes the connection,
-     * instead of growing an unbounded buffer forever.
-     *
-     * On overflow, this does NOT close the socket itself — same "write-before-close"
-     * ordering as the PROTOCOL_VIOLATION path.
-     */
+
     private String readBoundedLine(BufferedReader in) throws IOException {
         StringBuilder line = new StringBuilder();
         int c;
@@ -142,7 +145,7 @@ final class Connection {
             if (frame instanceof RegisterFrame register) {
                 handleRegister(register);
             } else {
-                reply(new ErrorFrame("PROTOCOL_VIOLATION", "first frame must be REGISTER"));
+                reply(new ErrorFrame("PROTOCOL_VIOLATION", "First frame must be REGISTER"));
                 outbound.offer(new ClosePill());
             }
             return;
@@ -192,8 +195,26 @@ final class Connection {
 
     /** Pushes the mailbox's next eligible message, if any, to this just-(re)attached connection. */
     private void deliverNextIfPending(LogicalClient client) {
-        client.mailbox().tryClaimNextForDelivery()
-                .ifPresent(entry -> reply(new DeliverFrame(entry.messageId(), entry.senderId(), entry.payload())));
+        client.mailbox().tryClaimNextForDelivery().ifPresent(entry -> {
+            reply(new DeliverFrame(entry.messageId(), entry.senderId(), entry.payload()));
+            scheduleAckTimeout(client, entry);
+        });
+    }
+
+    /**
+     * Arms a DELIVER_ACK timeout for one delivery attempt: if still unacknowledged after
+     * ackTimeoutMillis, reverts it to ACCEPTED and retries delivery (only to a
+     * still-live connection).
+     */
+    private void scheduleAckTimeout(LogicalClient client, MailboxEntry entry) {
+        if (ackTimeoutScheduler == null) {
+            return;
+        }
+        ackTimeoutScheduler.schedule(() -> {
+            if (client.mailbox().revertIfStillAttempted(entry.messageId(), entry)) {
+                client.connection().ifPresent(conn -> conn.deliverNextIfPending(client));
+            }
+        }, ackTimeoutMillis, TimeUnit.MILLISECONDS);
     }
 
     private void reply(Frame frame) {
@@ -231,7 +252,7 @@ final class Connection {
 
     /**Notify this client, then let the writer close it. */
     void shutdownWithNotice() {
-        reply(new ErrorFrame("SERVER_SHUTDOWN", "server is shutting down"));
+        reply(new ErrorFrame("SERVER_SHUTDOWN", "Server is shutting down"));
         outbound.offer(new ClosePill());
     }
 
@@ -257,13 +278,6 @@ final class Connection {
         }
     }
 
-    /**
-     * Items on the outbound queue. A plain String queue can't express "close after this
-     * is flushed" without a race: enqueue-then-close-from-another-thread has no
-     * guarantee the writer drained the queue first. ClosePill rides the same FIFO queue
-     * as any pending Line, so the writer only ever closes after actually writing
-     * whatever was queued ahead of it.
-     */
     private sealed interface OutboundItem permits Line, ClosePill {
     }
 

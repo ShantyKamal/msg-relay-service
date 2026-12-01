@@ -1,4 +1,4 @@
-# msg-relay-service
+# Message Relay Server
 
 TCP message relay server. Clients `REGISTER` under a `clientId`, `SEND` messages to other registered clients, and the server queues/delivers them (`DELIVER` / `DELIVER_ACK`) with store-and-forward semantics while the recipient is offline. See `protocol.md` for the wire format and `state-machines.md` for message/connection state transitions.
 

@@ -12,6 +12,8 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -89,7 +91,8 @@ class ConnectionDeliveryAckTest {
                 assertEquals("SEND_ACCEPTED msg1", readLine(clientA));
                 assertEquals("DELIVER msg1 clientA hello", readLine(clientB1));
 
-                // clientB disconnects before acking — entry is DELIVERY_ATTEMPTED, never ACKNOWLEDGED
+                // clientB disconnects before acking — entry reverts to ACCEPTED immediately
+                // (detach(), not a lazy revert deferred until the next reconnect)
                 clientB1.close();
                 awaitTrue(() -> recipient.connection().isEmpty());
 
@@ -100,12 +103,46 @@ class ConnectionDeliveryAckTest {
         }
     }
 
+    @Test
+    @Timeout(5)
+    void deliverAck_notReceivedWithinTimeout_redeliversToStillConnectedRecipient() throws IOException {
+        try (ServerSocket serverSocket = new ServerSocket(0)) {
+            Registration registration = new Registration(new RelayConfig(10));
+            ScheduledExecutorService ackTimeoutScheduler = Executors.newSingleThreadScheduledExecutor();
+            try {
+                try (Socket clientA = connectAndRegister(serverSocket, registration, 1, "clientA");
+                     Socket clientB = connectAndRegister(
+                             serverSocket, registration, 2, "clientB", ackTimeoutScheduler, 200)) {
+
+                    write(clientA, "SEND msg1 clientB hello\n");
+                    assertEquals("SEND_ACCEPTED msg1", readLine(clientA));
+                    assertEquals("DELIVER msg1 clientA hello", readLine(clientB));
+
+                    // clientB never acks; it's still connected, so after the 200ms ack
+                    // timeout the server reverts msg1 to ACCEPTED and retries delivery
+                    // on this same connection, without clientB ever disconnecting
+                    assertEquals("DELIVER msg1 clientA hello", readLine(clientB));
+                }
+            } finally {
+                ackTimeoutScheduler.shutdownNow();
+            }
+        }
+    }
+
     private static Socket connectAndRegister(
             ServerSocket serverSocket, Registration registration, int connectionId, String clientId)
             throws IOException {
+        return connectAndRegister(serverSocket, registration, connectionId, clientId, null, 0);
+    }
+
+    private static Socket connectAndRegister(
+            ServerSocket serverSocket, Registration registration, int connectionId, String clientId,
+            ScheduledExecutorService ackTimeoutScheduler, long ackTimeoutMillis)
+            throws IOException {
         Socket clientSocket = new Socket("localhost", serverSocket.getLocalPort());
         Socket acceptedSocket = serverSocket.accept();
-        new Connection(connectionId, acceptedSocket, registration).start();
+        new Connection(connectionId, acceptedSocket, registration, 100, 4096, 300,
+                ackTimeoutScheduler, ackTimeoutMillis, () -> { }).start();
 
         clientSocket.setSoTimeout(2000);
         write(clientSocket, "REGISTER " + clientId + "\n");

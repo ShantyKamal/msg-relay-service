@@ -40,9 +40,14 @@ final class LogicalClient {
         return Optional.ofNullable(previous);
     }
 
+    /**
+     * Detaches on disconnect. Reverts any in-flight (DELIVERY_ATTEMPTED) entry back to
+     * ACCEPTED immediately.
+     */
     synchronized void detach(Connection connection) {
         if (this.connection == connection) {
             this.connection = null;
+            mailbox.revertInFlightToPending();
         }
     }
 }
