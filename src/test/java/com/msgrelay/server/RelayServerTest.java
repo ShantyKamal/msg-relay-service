@@ -58,7 +58,7 @@ class RelayServerTest {
 
             server.shutdown();
 
-            assertEquals("ERROR SERVER_SHUTDOWN server is shutting down", readLine(client));
+            assertEquals("ERROR SERVER_SHUTDOWN Server is shutting down", readLine(client));
             assertEquals(-1, client.getInputStream().read(), "connection should be closed after shutdown");
         }
     }
