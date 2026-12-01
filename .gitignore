@@ -1,0 +1,6 @@
+target/
+*.class
+.idea/
+.DS_Store
+texcess/
+.claude/settings.local.json
