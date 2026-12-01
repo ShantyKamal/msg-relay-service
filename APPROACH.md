@@ -287,19 +287,24 @@ Also shared, but server bookkeeping rather than relay state (not in the original
 
 ## Trade-offs
 
-- One mailbox and one delivery-attempt position per recipient provide FIFO and avoid complex windowing.
-- Sequential per-recipient delivery can head-of-line block that recipient while later messages wait.
-- Text framing and greedy payload parsing keep the protocol simple, but payloads cannot contain literal newline characters.
+- **Stop-and-wait delivery.** One in-flight message per recipient at a time. Tradeoff: caps per-recipient throughput to ~1 msg/RTT instead of pipelining. Decision: simplicity and free FIFO over throughput.
+- **Drop-on-full outbound queue.** Enqueues use non-blocking `offer()`, not a blocking/unbounded queue. Tradeoff: a full queue silently drops instead of guaranteeing delivery. Decision: req 14 (no client blocks another) outranks that risk.
+- **Per-mailbox locking.** Each recipient's mailbox has its own lock, not one global lock. Tradeoff: more contention isolation, more races to get right. Decision: isolation wins for req 15.
+- **TCP keepalive, not app heartbeat.** Dead-peer detection relies on `SO_KEEPALIVE` only. Tradeoff: industry standard is a custom `PING`/`PONG`, far faster detection. Decision: avoid a second protocol surface, accept slower detection.
+- **Platform threads, not virtual.** One OS thread each for reader/writer. Tradeoff: caps max connections well below what virtual threads could do. Decision: simplicity now, `synchronized` locks would need rework first anyway.
+- **Fixed-interval retry, no backoff/DLQ.** Unacked messages retry forever at the same interval. Tradeoff: no max-attempts or dead-letter state. Decision: meets the stated requirement; backoff/DLQ wasn't asked for.
+- **Left a resend/ack race un-fixed.** A resend racing a concurrent ack can be silently absorbed. Tradeoff: looks like a bug at a glance. Decision: it's correct idempotent behavior — "fixing" it would cause duplicate delivery.
+- **Text framing, not binary.** Newline-delimited, greedy trailing payload. Tradeoff: payload can't contain a literal newline. Decision: human-readable/debuggable over `nc` outweighs that limit.
 
 ## Known Limitations
-- **Memory:** bounded, but every bound is a fixed in-memory constant, not adaptive to actual system resources. Default config: 100 messages/mailbox, 300 chars/payload (so ≤30KB of payload bytes per mailbox at capacity), 32 max active connections (derived from a 64MB thread-stack budget), 100-item outbound queues per connection, 4096-char max line. Registrations and mailboxes are never evicted once created — a client that registers once and never returns holds that memory for the life of the process (`if-time-allowed.md` #4).
-- **Throughput:** constrained by design, not just as a side effect — one in-flight (`DELIVERY_ATTEMPTED`) message per recipient at a time (head-of-line blocking), one `synchronized` lock per mailbox, and platform threads (not virtual) capping total concurrent connections well below what the protocol logic alone could support. None of this was tuned for throughput; this exercise wasn't scored on scale (`if-time-allowed.md` #3).
-- Mailboxes, registrations, and message state are in-memory only — a process restart loses everything undelivered, since there's no persistence layer.
-- Stale/dead connections are detected via TCP-level failure only: an outright read/write I/O error, or — since `socket.setKeepAlive(true)` is enabled — the OS's own (slow-by-default) TCP keepalive eventually erroring the socket. No application-level heartbeat exists, so a connected-but-hung client process (not a dead transport) isn't detected at all by this mechanism.
-- The `DELIVER_ACK` timeout retry is unbounded: no backoff, no max-attempts, no dead-letter terminal state — a persistently non-acking (but connected) client gets retried at the same fixed interval forever (`if-time-allowed.md` #6).
-- A resend racing a concurrent ack of the same messageId can be silently absorbed with no new entry created — analyzed and deliberately left as-is, since the content was already delivered-and-acked once, satisfying the idempotency-key contract this protocol documents (`if-time-allowed.md` #8).
-- No automated test for req 14's slow-client isolation (a non-reading client shouldn't block others) or req 15's concurrent-multi-sender correctness (N threads sending to one recipient, no lost/duplicate/corrupted entries) — both planned, cut as not simple enough to finish safely in time. (a slow-client test would need deliberately engineering a deterministic saturation scenario (filling a queue or buffer without relying on flaky timing), and acconcurrent-multi-sender test needs real thread orchestration (synchronized start, then draining N deliveries while respecting head-of-line blocking)  Rather than fake
-  coverage or rush something fragile, I explicitly scoped them out)
+- **Memory:** fixed in-memory bounds only (100 msgs/mailbox, 32 max connections, etc.), never adaptive; mailboxes/registrations are never evicted (`if-time-allowed.md` #4).
+- **Throughput:** capped by design — head-of-line blocking, per-mailbox locks, platform threads — not tuned for scale (`if-time-allowed.md` #3).
+- **No persistence:** in-memory only; a restart loses everything undelivered.
+- **No app heartbeat:** dead-peer detection is TCP-keepalive-only (takes hours), so a hung-but-connected client isn't caught in a timely manner (see Trade-offs).
+- **No retry backoff/DLQ:** unbounded fixed-interval redelivery (see Trade-offs, `if-time-allowed.md` #6).
+- **One idempotency race left as-is:** resend racing a concurrent ack (see Trade-offs, `if-time-allowed.md` #8).
+- **Two reqs untested:** req 14 slow-client isolation, req 15 concurrent-multi-sender correctness — both planned, cut for time.
+- **Input validation is minimal — focused on core requirements, not edge cases.** E.g.: `clientId` allows embedded spaces (`REGISTER client A` registers `"client A"`, unreachable by any `SEND` since recipient parsing assumes no spaces); an empty `clientId` (`REGISTER ` with a trailing space) is accepted outright; and `messageId` uniqueness/well-formedness is trusted to the client, not enforced by the server.
 
 ## Next Steps
 
